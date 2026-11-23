@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Reflection;
 using BepInEx;
@@ -21,12 +21,12 @@ namespace BatchFurnitureCraftMod
 	public class BatchCraftPlugin : BaseUnityPlugin
 	{
 		public const string Guid = "com.juanberta.obenseuer.batchfurniturecraft";
-		public const string Version = "1.0.0";
+		public const string Version = "1.1.0";
 
 		internal static BatchCraftPlugin Instance;
 		internal static ManualLogSource Log;
 		internal static ConfigEntry<bool> Enabled;
-		internal static ConfigEntry<KeyboardShortcut> MoreKey, LessKey;
+		internal static ConfigEntry<KeyboardShortcut> MoreKey, LessKey, CraftAllKey;
 		internal static ConfigEntry<int> BigStep, MaxAmount;
 		internal static ConfigEntry<bool> ShowOverlay;
 
@@ -37,7 +37,7 @@ namespace BatchFurnitureCraftMod
 		internal static int Total;           // size of this batch
 		internal static TaskItemBlueprint Blueprint;
 		internal static ShopBaseUI Ui;
-		internal static bool Ours, InDone;
+		internal static bool Ours, InDone, PendingAll, AllRun;
 
 		private static readonly MethodInfo craft = AccessTools.Method(typeof(ShopBaseUI), "Craft");
 		private static readonly PropertyInfo shopUiProp = AccessTools.Property(typeof(ShopController), "ShopUI");
@@ -54,6 +54,7 @@ namespace BatchFurnitureCraftMod
 			Enabled = Config.Bind("General", "Enabled", true, "Batch crafting at furniture crafting tables.");
 			MoreKey = Config.Bind("Keys", "MoreKey", new KeyboardShortcut(KeyCode.PageUp), "In the furniture crafting menu: craft one more of the selected blueprint. Hold Shift for a bigger step.");
 			LessKey = Config.Bind("Keys", "LessKey", new KeyboardShortcut(KeyCode.PageDown), "In the furniture crafting menu: craft one less. Hold Shift for a bigger step.");
+			CraftAllKey = Config.Bind("Keys", "CraftAllKey", new KeyboardShortcut(KeyCode.PageUp, KeyCode.LeftControl), "In the furniture crafting menu: craft the selected blueprint again and again until the materials run out (or you cancel, get too tired or close the menu).");
 			BigStep = Config.Bind("Amount", "BigStep", 5, new ConfigDescription("Step used while Shift is held.", new AcceptableValueRange<int>(2, 50)));
 			MaxAmount = Config.Bind("Amount", "MaxAmount", 99, new ConfigDescription("Most you can queue in one batch.", new AcceptableValueRange<int>(1, 999)));
 			ShowOverlay = Config.Bind("Interface", "ShowOverlay", true, "Show the 'Craft x N' bar at the bottom of the furniture crafting menu.");
@@ -89,7 +90,7 @@ namespace BatchFurnitureCraftMod
 
 		private static void CraftPrefix(ShopBaseUI __instance)
 		{
-			if (!Ours && Enabled.Value) { Remaining = 0; Done = 0; Total = 0; Blueprint = null; }
+			if (!Ours && Enabled.Value) { Remaining = 0; Done = 0; Total = 0; Blueprint = null; AllRun = false; }
 		}
 
 		private static void CraftPostfix(ShopBaseUI __instance)
@@ -99,6 +100,18 @@ namespace BatchFurnitureCraftMod
 			if (Ours)
 			{
 				if (!started) EndBatch("not enough materials, or you are too tired");
+				return;
+			}
+			bool all = PendingAll;
+			PendingAll = false;
+			if (started && all)
+			{
+				Ui = __instance;
+				Blueprint = Selected(__instance);
+				Total = 0;
+				AllRun = true;
+				Remaining = int.MaxValue;
+				Done = 0;
 				return;
 			}
 			if (started && Amount > 1)
@@ -129,12 +142,12 @@ namespace BatchFurnitureCraftMod
 		private static void StopPrefix(bool cancel)
 		{
 			// the player cancelled the craft in progress (not the game finishing one): the batch ends
-			if (cancel && !InDone && Remaining > 0) { Notify("Batch cancelled", "Crafted " + Done + " of " + Total + "."); Reset(); }
+			if (cancel && !InDone && Remaining > 0) { Notify("Batch cancelled", "Crafted " + CountText() + "."); Reset(); }
 		}
 
 		private static void ClosePrefix()
 		{
-			if (Remaining > 0) Notify("Batch cancelled", "Menu closed after " + Done + " of " + Total + ".");
+			if (Remaining > 0) Notify("Batch cancelled", "Menu closed after " + CountText() + ".");
 			Reset();
 		}
 
@@ -154,11 +167,13 @@ namespace BatchFurnitureCraftMod
 
 		private static void EndBatch(string why)
 		{
-			if (Total > 1) Notify("Batch stopped", "Crafted " + Done + " of " + Total + ": " + why + ".");
+			if (Total > 1 || AllRun) Notify("Batch stopped", "Crafted " + CountText() + ": " + why + ".");
 			Reset();
 		}
 
-		private static void Reset() { Remaining = 0; Done = 0; Total = 0; Blueprint = null; Ours = false; }
+		private static string CountText() { return AllRun ? Done.ToString() : Done + " of " + Total; }
+
+		private static void Reset() { Remaining = 0; Done = 0; Total = 0; Blueprint = null; Ours = false; AllRun = false; PendingAll = false; }
 
 		private static void Notify(string title, string text)
 		{
@@ -191,7 +206,14 @@ namespace BatchFurnitureCraftMod
 			if (Remaining > 0 || ui.IsCrafting()) return;   // the amount is fixed while a batch runs
 			bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
 			int step = shift ? BigStep.Value : 1;
-			if (MoreKey.Value.IsDown()) Amount = Mathf.Min(MaxAmount.Value, Amount + step);
+			if (CraftAllKey.Value.IsDown())
+			{
+				if (Selected(ui) == null || ui.currentSelection.shopSlotType != BuildingSystemShopSlot.ShopSlotType.ShopSlot) return;
+				PendingAll = true;
+				try { ui.InfoButtonPressed(); } catch (Exception e) { Log.LogWarning("Craft all failed: " + e.Message); }
+				PendingAll = false;
+			}
+			else if (MoreKey.Value.IsDown()) Amount = Mathf.Min(MaxAmount.Value, Amount + step);
 			else if (LessKey.Value.IsDown()) Amount = Mathf.Max(1, Amount - step);
 		}
 
@@ -209,9 +231,10 @@ namespace BatchFurnitureCraftMod
 				label.normal.textColor = new Color(0.95f, 0.9f, 0.75f);
 			}
 			string text;
-			if (Remaining > 0 || (Total > 1 && ui.IsCrafting())) text = "Batch: crafting " + (Done + 1) + " of " + Total;
-			else text = "Craft x" + Amount + "   [" + MoreKey.Value + " / " + LessKey.Value + ", Shift = " + BigStep.Value + "]";
-			float w = 420f, h = 34f;
+			if (AllRun && (Remaining > 0 || ui.IsCrafting())) text = "Craft all: crafting #" + (Done + 1);
+			else if (Remaining > 0 || (Total > 1 && ui.IsCrafting())) text = "Batch: crafting " + (Done + 1) + " of " + Total;
+			else text = "Craft x" + Amount + "   [" + MoreKey.Value + " / " + LessKey.Value + ", Shift = " + BigStep.Value + "]   Craft all: " + CraftAllKey.Value;
+			float w = 560f, h = 34f;
 			Rect r = new Rect((Screen.width - w) / 2f, Screen.height - h - 28f, w, h);
 			GUI.Box(r, GUIContent.none, box);
 			GUI.Label(r, text, label);
