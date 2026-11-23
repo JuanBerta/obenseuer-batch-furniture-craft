@@ -1,5 +1,7 @@
 ﻿using System;
-using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
@@ -12,34 +14,33 @@ using UnityEngine;
 namespace BatchFurnitureCraftMod
 {
 	/// <summary>
-	/// Batch Furniture Craft: pick how many of a furniture blueprint to craft at a furniture crafting table, press Craft once,
-	/// and the table crafts them one after another. Every craft is the game's own (materials taken one craft at a time,
-	/// crafting time, tiredness check, skill XP), so this only presses Craft again when one finishes. Cancel, close the menu,
-	/// change blueprint or run out of materials and the batch ends.
+	/// Batch Furniture Craft: pick how many of a furniture blueprint to craft (or "all the materials allow"), press Craft once,
+	/// and they are all made in ONE crafting session: the time of a single craft, the materials of all of them taken at the start,
+	/// all the furniture delivered at the end. The game's own Craft does the first one; this takes the materials for the rest
+	/// and adds the rest of the furniture when the session finishes.
 	/// </summary>
 	[BepInPlugin(Guid, "Obenseuer Batch Furniture Craft", Version)]
 	public class BatchCraftPlugin : BaseUnityPlugin
 	{
 		public const string Guid = "com.juanberta.obenseuer.batchfurniturecraft";
-		public const string Version = "1.1.0";
+		public const string Version = "2.0.0";
 
 		internal static BatchCraftPlugin Instance;
 		internal static ManualLogSource Log;
-		internal static ConfigEntry<bool> Enabled;
+		internal static ConfigEntry<bool> Enabled, ShowOverlay, XpForEach;
 		internal static ConfigEntry<KeyboardShortcut> MoreKey, LessKey, CraftAllKey;
-		internal static ConfigEntry<int> BigStep, MaxAmount;
-		internal static ConfigEntry<bool> ShowOverlay;
+		internal static ConfigEntry<int> BigStep, MaxAmount, ExtraTime;
 
-		// batch state
-		internal static int Amount = 1;      // what the player picked
-		internal static int Remaining;       // crafts still to start after the current one
-		internal static int Done;            // crafts finished in this batch
-		internal static int Total;           // size of this batch
-		internal static TaskItemBlueprint Blueprint;
-		internal static ShopBaseUI Ui;
-		internal static bool Ours, InDone, PendingAll, AllRun;
+		internal static int Amount = 1;            // what the player picked
+		internal static bool PendingAll;           // Craft all key pressed: use the most the materials allow
+		private static int pendingCount = 1;       // size of the batch the Craft call in progress will make
+		private static string pendingTable;
+		private static bool inDone;
 
-		private static readonly MethodInfo craft = AccessTools.Method(typeof(ShopBaseUI), "Craft");
+		// batches in progress, per table (kept in a small file so closing the game mid-craft does not lose the extras)
+		private static readonly Dictionary<string, int> active = new Dictionary<string, int>();
+		private static string FilePath { get { return Path.Combine(Paths.ConfigPath, "com.juanberta.obenseuer.batchfurniturecraft.active.txt"); } }
+
 		private static readonly PropertyInfo shopUiProp = AccessTools.Property(typeof(ShopController), "ShopUI");
 
 		private ShopBaseUI overlayUi;
@@ -52,25 +53,27 @@ namespace BatchFurnitureCraftMod
 			Instance = this;
 			Log = Logger;
 			Enabled = Config.Bind("General", "Enabled", true, "Batch crafting at furniture crafting tables.");
-			MoreKey = Config.Bind("Keys", "MoreKey", new KeyboardShortcut(KeyCode.PageUp), "In the furniture crafting menu: craft one more of the selected blueprint. Hold Shift for a bigger step.");
+			MoreKey = Config.Bind("Keys", "MoreKey", new KeyboardShortcut(KeyCode.PageUp), "In the furniture crafting menu: craft one more of the selected blueprint in the same session. Hold Shift for a bigger step.");
 			LessKey = Config.Bind("Keys", "LessKey", new KeyboardShortcut(KeyCode.PageDown), "In the furniture crafting menu: craft one less. Hold Shift for a bigger step.");
-			CraftAllKey = Config.Bind("Keys", "CraftAllKey", new KeyboardShortcut(KeyCode.PageUp, KeyCode.LeftControl), "In the furniture crafting menu: craft the selected blueprint again and again until the materials run out (or you cancel, get too tired or close the menu).");
+			CraftAllKey = Config.Bind("Keys", "CraftAllKey", new KeyboardShortcut(KeyCode.PageUp, KeyCode.LeftControl), "In the furniture crafting menu: start crafting as many of the selected blueprint as your materials allow, all in one session.");
 			BigStep = Config.Bind("Amount", "BigStep", 5, new ConfigDescription("Step used while Shift is held.", new AcceptableValueRange<int>(2, 50)));
-			MaxAmount = Config.Bind("Amount", "MaxAmount", 99, new ConfigDescription("Most you can queue in one batch.", new AcceptableValueRange<int>(1, 999)));
+			MaxAmount = Config.Bind("Amount", "MaxAmount", 99, new ConfigDescription("Most you can craft in one session.", new AcceptableValueRange<int>(1, 999)));
+			ExtraTime = Config.Bind("Time", "ExtraTimePercent", 0, new ConfigDescription("Extra crafting time for each additional piece, as a percentage of one craft's time. 0 = the whole batch takes the time of a single craft; 100 = no time saved.", new AcceptableValueRange<int>(0, 100)));
+			XpForEach = Config.Bind("Skills", "XpForEachPiece", true, "Give the crafting skill XP for every piece in the batch, as if you had crafted them one by one.");
 			ShowOverlay = Config.Bind("Interface", "ShowOverlay", true, "Show the 'Craft x N' bar at the bottom of the furniture crafting menu.");
+			LoadActive();
 			try
 			{
 				var h = new Harmony(Guid);
-				Patch(h, "Craft", prefix: nameof(CraftPrefix), postfix: nameof(CraftPostfix));
-				Patch(h, "OnCraftingDone", prefix: nameof(DonePrefix), postfix: nameof(DonePostfix), finalizer: nameof(DoneFinalizer));
-				Patch(h, "StopCrafting", prefix: nameof(StopPrefix));
-				Patch(h, "CloseMenu", prefix: nameof(ClosePrefix));
+				Patch(h, "Craft", nameof(CraftPrefix), nameof(CraftPostfix), null);
+				Patch(h, "OnCraftingDone", nameof(DonePrefix), nameof(DonePostfix), nameof(DoneFinalizer));
+				Patch(h, "StopCrafting", nameof(StopPrefix), null, null);
 			}
 			catch (Exception e) { Logger.LogError("Patching failed: " + e); }
 			Logger.LogInfo("Obenseuer Batch Furniture Craft " + Version + " loaded.");
 		}
 
-		private void Patch(Harmony h, string method, string prefix = null, string postfix = null, string finalizer = null)
+		private void Patch(Harmony h, string method, string prefix, string postfix, string finalizer)
 		{
 			MethodInfo m = AccessTools.Method(typeof(ShopBaseUI), method);
 			if (m == null) { Logger.LogWarning("ShopBaseUI." + method + " not found: batch crafting may not work."); return; }
@@ -80,7 +83,42 @@ namespace BatchFurnitureCraftMod
 				finalizer: finalizer != null ? new HarmonyMethod(typeof(BatchCraftPlugin), finalizer) : null);
 		}
 
-		// ---- the game's Craft button ----
+		// ---- persistence ----
+
+		private static void LoadActive()
+		{
+			try
+			{
+				if (!File.Exists(FilePath)) return;
+				foreach (string line in File.ReadAllLines(FilePath))
+				{
+					int i = line.LastIndexOf('\t');
+					int n;
+					if (i > 0 && int.TryParse(line.Substring(i + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) active[line.Substring(0, i)] = n;
+				}
+			}
+			catch (Exception e) { Log.LogWarning("Could not read the batch file: " + e.Message); }
+		}
+
+		private static void SaveActive()
+		{
+			try
+			{
+				var lines = new List<string>();
+				foreach (var kv in active) lines.Add(kv.Key + "\t" + kv.Value.ToString(CultureInfo.InvariantCulture));
+				File.WriteAllLines(FilePath, lines.ToArray());
+			}
+			catch (Exception e) { Log.LogWarning("Could not write the batch file: " + e.Message); }
+		}
+
+		private static string TableKey(BaseCrafting table)
+		{
+			if (table == null) return null;
+			Vector3 p = table.transform.position;
+			return table.gameObject.scene.name + "@" + Mathf.RoundToInt(p.x * 10f) + "," + Mathf.RoundToInt(p.y * 10f) + "," + Mathf.RoundToInt(p.z * 10f);
+		}
+
+		// ---- materials ----
 
 		private static TaskItemBlueprint Selected(ShopBaseUI ui)
 		{
@@ -88,92 +126,144 @@ namespace BatchFurnitureCraftMod
 			catch (Exception) { return null; }
 		}
 
+		private static BuildingSystem.FurnitureInfo FirstOwned(Furniture.ReseourceItem r)
+		{
+			if (r.furniture != null) return BuildingSystem.instance.GetFurniture(r.furniture);
+			if (r.furnitureGroup != null)
+				foreach (Furniture f in r.furnitureGroup.furnitures)
+				{
+					var info = BuildingSystem.instance.GetFurniture(f);
+					if (info != null) return info;   // the same one the game's Craft takes from
+				}
+			return null;
+		}
+
+		private static bool Has(TaskItemBlueprint bp, int n)
+		{
+			foreach (Furniture.ReseourceItem r in bp.resourceItems)
+			{
+				int need = r.amount * n;
+				if (r.furniture != null || r.furnitureGroup != null)
+				{
+					var info = FirstOwned(r);
+					if (info == null || info.amount < need) return false;
+				}
+				else if (r.item.Item.GetMetaOfType<OS.Items.ItemAmmodata>() != null)
+				{
+					if (Inventory.instance.FindAndGetTotalAmmo(r.item.ID) < need) return false;
+				}
+				else if (!Inventory.instance.CheckForItem(r.item.ID, need)) return false;
+			}
+			return true;
+		}
+
+		/// <summary>How many crafts the materials allow, up to the cap.</summary>
+		private static int Affordable(TaskItemBlueprint bp, int cap)
+		{
+			int n = 0;
+			while (n < cap && Has(bp, n + 1)) n++;
+			return n;
+		}
+
+		private static void TakeExtra(TaskItemBlueprint bp, int extraCrafts)
+		{
+			foreach (Furniture.ReseourceItem r in bp.resourceItems)
+			{
+				int amount = r.amount * extraCrafts;
+				if (r.furniture != null || r.furnitureGroup != null)
+				{
+					var info = FirstOwned(r);
+					if (info != null) BuildingSystem.instance.RemoveFurniture(info, amount);
+				}
+				else if (r.item.Item.GetMetaOfType<OS.Items.ItemAmmodata>() != null)
+				{
+					for (int j = 0; j < amount; j++) Inventory.instance.FindAndChangeItemAmmo(r.item.ID);
+				}
+				else Inventory.instance.RemoveItems(r.item.ID, amount);
+			}
+		}
+
+		// ---- the game's Craft button ----
+
 		private static void CraftPrefix(ShopBaseUI __instance)
 		{
-			if (!Ours && Enabled.Value) { Remaining = 0; Done = 0; Total = 0; Blueprint = null; AllRun = false; }
+			pendingCount = 1;
+			pendingTable = null;
+			if (!Enabled.Value) return;
+			try
+			{
+				TaskItemBlueprint bp = Selected(__instance);
+				if (bp == null || __instance.CurrentCrafting == null) return;
+				int want = PendingAll ? MaxAmount.Value : Amount;
+				if (want <= 1 && !PendingAll) return;
+				int n = Affordable(bp, want);
+				if (n > 1) { pendingCount = n; pendingTable = TableKey(__instance.CurrentCrafting); }
+			}
+			catch (Exception e) { Log.LogWarning("Batch check failed: " + e.Message); }
+			finally { PendingAll = false; }
 		}
 
 		private static void CraftPostfix(ShopBaseUI __instance)
 		{
-			if (!Enabled.Value) return;
-			bool started = __instance.IsCrafting();
-			if (Ours)
+			int n = pendingCount;
+			string key = pendingTable;
+			pendingCount = 1; pendingTable = null;
+			if (n <= 1 || key == null || !__instance.IsCrafting()) return;
+			try
 			{
-				if (!started) EndBatch("not enough materials, or you are too tired");
-				return;
+				TaskItemBlueprint bp = __instance.CurrentCrafting.currentBlueprint;
+				if (bp == null) return;
+				TakeExtra(bp, n - 1);
+				if (ExtraTime.Value > 0) __instance.CurrentCrafting.craftingLength *= 1f + (n - 1) * ExtraTime.Value / 100f;
+				active[key] = n;
+				SaveActive();
+				Notify("Batch started", n + " x " + Name(bp) + " in one session.");
 			}
-			bool all = PendingAll;
-			PendingAll = false;
-			if (started && all)
+			catch (Exception e) { Log.LogWarning("Batch start failed: " + e.Message); }
+		}
+
+		private static string Name(TaskItemBlueprint bp)
+		{
+			try { return bp.result != null ? bp.result.title : "furniture"; } catch (Exception) { return "furniture"; }
+		}
+
+		// ---- finishing / cancelling ----
+
+		private static void DonePrefix(ShopBaseUI __instance, ref int __state)
+		{
+			inDone = true;
+			__state = 0;
+			try { int n; if (active.TryGetValue(TableKey(__instance.CurrentCrafting) ?? "", out n)) __state = n; } catch (Exception) { }
+		}
+
+		private static void DoneFinalizer() { inDone = false; }
+
+		private static void DonePostfix(ShopBaseUI __instance, TaskItemBlueprint blueprint, int __state)
+		{
+			if (__state <= 1) return;
+			try
 			{
-				Ui = __instance;
-				Blueprint = Selected(__instance);
-				Total = 0;
-				AllRun = true;
-				Remaining = int.MaxValue;
-				Done = 0;
-				return;
+				active.Remove(TableKey(__instance.CurrentCrafting) ?? "");
+				SaveActive();
+				int extra = __state - 1;
+				if (blueprint != null && blueprint.result != null)
+				{
+					GameObject saved;
+					BuildingSystem.instance.AddFurniture(blueprint.result, null, out saved, blueprint.Amount * extra);
+					if (XpForEach.Value && blueprint.skill != PlayerStats.PlayerSkillType.None)
+						for (int i = 0; i < extra; i++) PlayerStats.instance.SkillSuccess(blueprint.skill, 0.1f, false, 1f, (int)blueprint.GetProcessTime());
+					Notify("Batch done", "Crafted " + __state + " x " + Name(blueprint) + ".");
+				}
 			}
-			if (started && Amount > 1)
-			{
-				Ui = __instance;
-				Blueprint = Selected(__instance);
-				Total = Amount;
-				Remaining = Amount - 1;
-				Done = 0;
-			}
+			catch (Exception e) { Log.LogWarning("Batch finish failed: " + e.Message); }
 		}
 
-		private static void DonePrefix() { InDone = true; }
-		private static void DoneFinalizer() { InDone = false; }
-
-		private static void DonePostfix(ShopBaseUI __instance)
+		private static void StopPrefix(ShopBaseUI __instance, bool cancel)
 		{
-			if (Remaining <= 0 || Blueprint == null)
-			{
-				if (Total > 1 && Remaining <= 0 && Blueprint != null) Notify("Batch done", "Crafted " + (Done + 1) + " of " + Total + ".");
-				Reset();
-				return;
-			}
-			Done++;
-			Instance.StartCoroutine(Next(__instance));
+			// a cancel that is not the game finishing a craft: the extras are lost with the rest of the materials, as in the game
+			if (!cancel || inDone) return;
+			try { if (active.Remove(TableKey(__instance.CurrentCrafting) ?? "")) SaveActive(); } catch (Exception) { }
 		}
-
-		private static void StopPrefix(bool cancel)
-		{
-			// the player cancelled the craft in progress (not the game finishing one): the batch ends
-			if (cancel && !InDone && Remaining > 0) { Notify("Batch cancelled", "Crafted " + CountText() + "."); Reset(); }
-		}
-
-		private static void ClosePrefix()
-		{
-			if (Remaining > 0) Notify("Batch cancelled", "Menu closed after " + CountText() + ".");
-			Reset();
-		}
-
-		private static IEnumerator Next(ShopBaseUI ui)
-		{
-			yield return new WaitForSecondsRealtime(0.4f);   // the game refreshes the menu 0.2 s after a craft
-			if (Remaining <= 0 || ui == null || ui != Ui) { Reset(); yield break; }
-			if (ui.CurrentCrafting == null || ui.IsCrafting()) { Reset(); yield break; }
-			if (Selected(ui) != Blueprint) { EndBatch("you changed blueprint"); yield break; }
-			if (!Blueprint.PlayerHasResources()) { EndBatch("not enough materials"); yield break; }
-			Remaining--;
-			Ours = true;
-			try { craft.Invoke(ui, null); }
-			catch (Exception e) { Log.LogWarning("Craft failed: " + e.Message); Reset(); }
-			finally { Ours = false; }
-		}
-
-		private static void EndBatch(string why)
-		{
-			if (Total > 1 || AllRun) Notify("Batch stopped", "Crafted " + CountText() + ": " + why + ".");
-			Reset();
-		}
-
-		private static string CountText() { return AllRun ? Done.ToString() : Done + " of " + Total; }
-
-		private static void Reset() { Remaining = 0; Done = 0; Total = 0; Blueprint = null; Ours = false; AllRun = false; PendingAll = false; }
 
 		private static void Notify(string title, string text)
 		{
@@ -202,8 +292,7 @@ namespace BatchFurnitureCraftMod
 		{
 			if (!Enabled.Value) return;
 			ShopBaseUI ui = MenuUi();
-			if (ui == null) return;
-			if (Remaining > 0 || ui.IsCrafting()) return;   // the amount is fixed while a batch runs
+			if (ui == null || ui.IsCrafting()) return;
 			bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
 			int step = shift ? BigStep.Value : 1;
 			if (CraftAllKey.Value.IsDown())
@@ -222,7 +311,8 @@ namespace BatchFurnitureCraftMod
 			if (!Enabled.Value || !ShowOverlay.Value) return;
 			ShopBaseUI ui = overlayUi;
 			if (ui == null || ShopController.instance == null || !ShopController.instance.menuIsOpen) return;
-			if (Selected(ui) == null) return;
+			TaskItemBlueprint bp = Selected(ui);
+			if (bp == null) return;
 			if (box == null)
 			{
 				bg = new Texture2D(1, 1); bg.SetPixel(0, 0, new Color(0.08f, 0.08f, 0.08f, 0.88f)); bg.Apply();
@@ -231,10 +321,15 @@ namespace BatchFurnitureCraftMod
 				label.normal.textColor = new Color(0.95f, 0.9f, 0.75f);
 			}
 			string text;
-			if (AllRun && (Remaining > 0 || ui.IsCrafting())) text = "Craft all: crafting #" + (Done + 1);
-			else if (Remaining > 0 || (Total > 1 && ui.IsCrafting())) text = "Batch: crafting " + (Done + 1) + " of " + Total;
-			else text = "Craft x" + Amount + "   [" + MoreKey.Value + " / " + LessKey.Value + ", Shift = " + BigStep.Value + "]   Craft all: " + CraftAllKey.Value;
-			float w = 560f, h = 34f;
+			int running;
+			if (ui.IsCrafting())
+				text = active.TryGetValue(TableKey(ui.CurrentCrafting) ?? "", out running) ? "Batch of " + running + " in progress" : "Crafting";
+			else
+			{
+				int can = Affordable(bp, MaxAmount.Value);
+				text = "Craft x" + Mathf.Min(Amount, Mathf.Max(1, can)) + " in one session (can make " + can + ")   [" + MoreKey.Value + " / " + LessKey.Value + ", Shift = " + BigStep.Value + "]   All: " + CraftAllKey.Value;
+			}
+			float w = 700f, h = 34f;
 			Rect r = new Rect((Screen.width - w) / 2f, Screen.height - h - 28f, w, h);
 			GUI.Box(r, GUIContent.none, box);
 			GUI.Label(r, text, label);
