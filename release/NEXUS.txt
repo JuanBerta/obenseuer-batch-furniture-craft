@@ -1,0 +1,55 @@
+=== NAME ===
+Batch Furniture Craft
+
+=== CATEGORY ===
+Gameplay
+
+=== SHORT DESCRIPTION (summary) ===
+Craft several pieces of furniture in one crafting session, in the time of one. Pick an amount or craft all your materials allow. Made with AI assistance.
+
+=== FILE DESCRIPTION ===
+Batch Furniture Craft 2.0.0 for BepInEx 6. Extract into the Obenseuer folder.
+
+=== CHANGELOG ===
+2.0.0
+- First release on Nexus Mods.
+
+=== FULL DESCRIPTION (BBCode) ===
+[size=5][b]Batch Furniture Craft[/b][/size]
+[i]Craft several pieces of furniture in one crafting session.[/i]
+
+[size=4][b]How to use[/b][/size]
+[list=1]
+[*]Open a furniture crafting table and select a blueprint.
+[*]Press PageUp / PageDown to choose how many (hold Shift to step by 5).
+[*]Press Craft once.
+[/list]
+Or press Ctrl + PageUp to craft as many as your materials allow. The bar at the bottom of the menu shows how many that is.
+
+[size=4][b]What happens[/b][/size]
+[list]
+[*]The whole batch takes the time of a single craft (configurable).
+[*]The materials for every piece are taken when you start, and all the furniture is delivered when it finishes.
+[*]Skill XP is given for every piece (configurable).
+[*]If you close the game mid-craft, the batch is remembered.
+[*]Cancelling a craft loses the materials, as in the game.
+[*]The mod does not add anything to your save file.
+[/list]
+
+[size=4][b]About the screenshots[/b][/size]
+The bar at the bottom is this mod. The buttons at the top (take materials from the bank) belong to my separate Bank Inventory mod and are not included.
+
+[size=4][b]Requirements[/b][/size]
+Obenseuer with BepInEx 6 (x64).
+
+[size=4][b]Installation[/b][/size]
+Extract the zip into your Obenseuer folder. The mod ends up in BepInEx\plugins\Obenseuer-BatchFurnitureCraft\.
+
+[size=4][b]Config[/b][/size]
+BepInEx\config\com.juanberta.obenseuer.batchfurniturecraft.cfg: keys, step size, maximum amount, extra time per piece, XP and the overlay.
+
+[size=4][b]Source code[/b][/size]
+[url=https://github.com/JuanBerta/obenseuer-batch-furniture-craft]github.com/JuanBerta/obenseuer-batch-furniture-craft[/url]
+
+[size=4][b]Made with AI[/b][/size]
+This mod was written with the assistance of AI (Claude by Anthropic) under my direction.
